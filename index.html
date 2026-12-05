@@ -14,15 +14,21 @@
     #status { font-weight: bold; color: #2b6cb0; }
     .card { background: white; border-radius: 12px; padding: 12px; margin-top: 16px; }
     .card img { width: 100%; border-radius: 8px; }
-    .card pre { white-space: pre-wrap; font-size: 0.9em; background: #eee;
+    .card pre { white-space: pre-wrap; font-size: 0.85em; background: #eee;
                 padding: 8px; border-radius: 8px; }
+    .info { margin: 8px 0; }
+    table { width: 100%; border-collapse: collapse; margin: 8px 0; }
+    td { border-bottom: 1px solid #ddd; padding: 6px 4px; }
+    td.amount { text-align: right; white-space: nowrap; }
+    .ok { color: #2f855a; font-weight: bold; }
+    .warn { color: #c05621; font-weight: bold; }
   </style>
   <!-- ブラウザの中で文字を読む部品(Tesseract.js) -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
   <h1>Kシート</h1>
-  <p>レシートを撮影するか、写真を選んでください。</p>
+  <p>レシートを1枚ずつ、文字がまっすぐ立つ向きで撮ってください。</p>
   <div class="buttons">
     <label>撮影する
       <input type="file" accept="image/*" capture="environment" id="camera">
@@ -35,8 +41,102 @@
   <div id="results"></div>
   <script>
     let worker = null;
+    const DATE_RE = /(20\d{2})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})/;
+    // 品目ではない金額の行(お預り・お釣り・税など)
+    const SKIP_RE = /預|釣|税|対象|小計|残高|ポイント|エコポ|決済/;
+
     function setStatus(text) {
       document.getElementById('status').textContent = text;
+    }
+    // 要素を作る小さな道具(文字は textContent で入れて安全に)
+    function el(tag, text, cls) {
+      const e = document.createElement(tag);
+      if (text !== undefined) e.textContent = text;
+      if (cls) e.className = cls;
+      return e;
+    }
+    function yen(n) {
+      return '¥' + n.toLocaleString('ja-JP');
+    }
+    // 読み取った文字を整える:\を¥に、日本語の間の空白を消す、空行を捨てる
+    function normalize(text) {
+      return text.split('\n')
+        .map(l => l.replace(/\\/g, '¥')
+                   .replace(/([^\x00-\x7F])\s+(?=[^\x00-\x7F])/g, '$1')
+                   .trim())
+        .filter(l => l);
+    }
+    // 行から金額を取り出す(なければ null)
+    function parseAmount(line) {
+      const m = line.match(/¥\s*(\d[\d,.\s]*)/);
+      if (!m) return null;
+      const n = parseInt(m[1].replace(/[^\d]/g, ''), 10);
+      return isNaN(n) ? null : n;
+    }
+    // レシート1枚分の文字から、日付・店名・品目・合計を拾い出す
+    function parseReceipt(raw) {
+      const lines = normalize(raw);
+      let date = null, store = null;
+      const amountLines = [];
+      lines.forEach((l, i) => {
+        if (!date) {
+          const d = l.match(DATE_RE);
+          if (d) date = d[1] + '-' + d[2].padStart(2, '0') + '-' + d[3].padStart(2, '0');
+        }
+        if (!store && l.includes('店')) store = l.replace(/[|｜]/g, '').trim();
+        const a = parseAmount(l);
+        if (a !== null) amountLines.push({ i: i, l: l, a: a });
+      });
+      // 合計を探す。見つからなければ、お預り・お釣り以外でいちばん大きい金額を推定値にする
+      let total = null, totalIdx = -1, guessed = false;
+      const t = amountLines.find(x => /合計/.test(x.l) && !/税|対象/.test(x.l));
+      if (t) {
+        total = t.a; totalIdx = t.i;
+      } else {
+        const c = amountLines.filter(x => !/預|釣/.test(x.l));
+        if (c.length) {
+          total = Math.max(...c.map(x => x.a));
+          totalIdx = c.find(x => x.a === total).i;
+          guessed = true;
+        }
+      }
+      // 合計より上にある金額の行を品目とみなす
+      const items = amountLines
+        .filter(x => x.i < totalIdx && !SKIP_RE.test(x.l))
+        .map(x => {
+          let name = x.l.split('¥')[0].replace(/[|｜=]/g, '').trim();
+          if (name.length < 2 && x.i > 0) name = lines[x.i - 1];
+          return { name: name, amount: x.a };
+        });
+      return { date: date, store: store, items: items, total: total, guessed: guessed, lines: lines };
+    }
+    // 拾い出した結果を画面に並べる
+    function showParsed(card, r) {
+      card.appendChild(el('div', '日付:' + (r.date || '読み取れず(要確認)'), 'info'));
+      card.appendChild(el('div', '購入先:' + (r.store || '読み取れず'), 'info'));
+      const table = el('table');
+      r.items.forEach(it => {
+        const tr = el('tr');
+        tr.appendChild(el('td', it.name));
+        tr.appendChild(el('td', yen(it.amount), 'amount'));
+        table.appendChild(tr);
+      });
+      card.appendChild(table);
+      if (r.total !== null) {
+        card.appendChild(el('div', '合計:' + yen(r.total) + (r.guessed ? '(推定)' : ''), 'info'));
+        const sum = r.items.reduce((s, it) => s + it.amount, 0);
+        if (r.items.length && sum === r.total) {
+          card.appendChild(el('div', '✅ 品目の合計と一致しています', 'ok'));
+        } else {
+          card.appendChild(el('div', '⚠️ 品目の合計(' + yen(sum) + ')と合いません。要確認', 'warn'));
+        }
+      } else {
+        card.appendChild(el('div', '⚠️ 合計が読み取れませんでした', 'warn'));
+      }
+      const details = el('details');
+      details.appendChild(el('summary', '読み取った文字(全部)'));
+      details.appendChild(el('pre', r.lines.join('\n')));
+      card.appendChild(details);
     }
     // 文字を読む係(ワーカー)を1回だけ準備する
     async function getWorker() {
@@ -52,24 +152,23 @@
       }
       return worker;
     }
-    // 選ばれた写真を1枚ずつ表示して、文字を読み取る
+    // 選ばれた写真を1枚ずつ表示して、文字を読み取って整理する
     async function handlePhotos(files) {
       const results = document.getElementById('results');
       results.innerHTML = '';
       const w = await getWorker();
       for (let i = 0; i < files.length; i++) {
-        const card = document.createElement('div');
-        card.className = 'card';
-        const img = document.createElement('img');
+        const card = el('div', undefined, 'card');
+        const img = el('img');
         img.src = URL.createObjectURL(files[i]);
-        const pre = document.createElement('pre');
-        pre.textContent = '読み取り待ち…';
         card.appendChild(img);
-        card.appendChild(pre);
+        const wait = el('p', '読み取り待ち…');
+        card.appendChild(wait);
         results.appendChild(card);
         setStatus((i + 1) + ' / ' + files.length + ' 枚目を読み取り中…');
         const { data: { text } } = await w.recognize(files[i]);
-        pre.textContent = text || '(文字が見つかりませんでした)';
+        wait.remove();
+        showParsed(card, parseReceipt(text || ''));
       }
       setStatus('完了しました(' + files.length + ' 枚)');
     }
