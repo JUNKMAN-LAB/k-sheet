@@ -16,10 +16,23 @@
     .card img { width: 100%; border-radius: 8px; }
     .card pre { white-space: pre-wrap; font-size: 0.85em; background: #eee;
                 padding: 8px; border-radius: 8px; }
-    .info { margin: 8px 0; }
-    table { width: 100%; border-collapse: collapse; margin: 8px 0; }
-    td { border-bottom: 1px solid #ddd; padding: 6px 4px; }
-    td.amount { text-align: right; white-space: nowrap; }
+    input, select { font-size: 16px; padding: 6px; box-sizing: border-box; }
+    .field { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    .field span { min-width: 5em; }
+    .field input { flex: 1; }
+    .item { border: 1px solid #ddd; border-radius: 8px; padding: 8px; margin: 8px 0; }
+    .item .name { width: 100%; }
+    .row2 { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+    .row2 .amt { flex: 1; }
+    .kinds { display: flex; gap: 4px; margin-top: 6px; }
+    .kinds button { flex: 1; padding: 8px 0; border: 1px solid #2b6cb0; background: white;
+                    color: #2b6cb0; border-radius: 8px; font-size: 0.95em; }
+    .kinds button.sel { background: #2b6cb0; color: white; }
+    .item select { width: 100%; margin-top: 6px; }
+    button.del { padding: 6px 10px; border: 1px solid #c53030; background: white;
+                 color: #c53030; border-radius: 8px; }
+    button.add { width: 100%; padding: 10px; margin: 4px 0 8px; border: 1px dashed #2b6cb0;
+                 background: white; color: #2b6cb0; border-radius: 8px; font-size: 1em; }
     .ok { color: #2f855a; font-weight: bold; }
     .warn { color: #c05621; font-weight: bold; }
   </style>
@@ -44,6 +57,9 @@
     const DATE_RE = /(20\d{2})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})/;
     // 品目ではない金額の行(お預り・お釣り・税など)
     const SKIP_RE = /預|釣|税|対象|小計|残高|ポイント|エコポ|決済/;
+    const KINDS = ['仕入れ', '経費', '私用', '要確認'];
+    const CATEGORIES = ['部品・材料', '梱包資材', '送料(商品以外)', '工具・備品',
+                        '交通費', '通信費', '手数料(その他)', 'その他'];
 
     function setStatus(text) {
       document.getElementById('status').textContent = text;
@@ -55,8 +71,19 @@
       if (cls) e.className = cls;
       return e;
     }
+    // 見出しと入力欄を横に並べる
+    function field(text, input) {
+      const d = el('div', undefined, 'field');
+      d.appendChild(el('span', text));
+      d.appendChild(input);
+      return d;
+    }
     function yen(n) {
       return '¥' + n.toLocaleString('ja-JP');
+    }
+    function toInt(s) {
+      const n = parseInt(s, 10);
+      return isNaN(n) ? 0 : n;
     }
     // 読み取った文字を整える:\を¥に、日本語の間の空白を消す、空行を捨てる
     function normalize(text) {
@@ -100,39 +127,124 @@
           guessed = true;
         }
       }
-      // 合計より上にある金額の行を品目とみなす
+      // 合計より上にある金額の行を品目とみなす(最初は全部「要確認」)
       const items = amountLines
         .filter(x => x.i < totalIdx && !SKIP_RE.test(x.l))
         .map(x => {
           let name = x.l.split('¥')[0].replace(/[|｜=]/g, '').trim();
           if (name.length < 2 && x.i > 0) name = lines[x.i - 1];
-          return { name: name, amount: x.a };
+          return { name: name, amount: x.a, kind: '要確認', category: '' };
         });
       return { date: date, store: store, items: items, total: total, guessed: guessed, lines: lines };
     }
-    // 拾い出した結果を画面に並べる
-    function showParsed(card, r) {
-      card.appendChild(el('div', '日付:' + (r.date || '読み取れず(要確認)'), 'info'));
-      card.appendChild(el('div', '購入先:' + (r.store || '読み取れず'), 'info'));
-      const table = el('table');
-      r.items.forEach(it => {
-        const tr = el('tr');
-        tr.appendChild(el('td', it.name));
-        tr.appendChild(el('td', yen(it.amount), 'amount'));
-        table.appendChild(tr);
+    // 読み取り結果を、手で直せる編集画面として並べる
+    function renderEditor(card, r) {
+      const dateIn = el('input');
+      dateIn.type = 'date';
+      dateIn.value = r.date || '';
+      const storeIn = el('input');
+      storeIn.type = 'text';
+      storeIn.value = r.store || '';
+      storeIn.placeholder = '購入先';
+      card.appendChild(field('日付', dateIn));
+      card.appendChild(field('購入先', storeIn));
+      dateIn.addEventListener('input', () => { r.date = dateIn.value; update(); });
+      storeIn.addEventListener('input', () => { r.store = storeIn.value; });
+
+      const list = el('div');
+      card.appendChild(list);
+      const addBtn = el('button', '+ 品目を追加', 'add');
+      card.appendChild(addBtn);
+
+      const totalIn = el('input');
+      totalIn.type = 'number';
+      totalIn.inputMode = 'numeric';
+      totalIn.value = r.total !== null ? r.total : '';
+      card.appendChild(field('合計' + (r.guessed ? '(推定)' : ''), totalIn));
+      totalIn.addEventListener('input', () => {
+        r.total = totalIn.value === '' ? null : toInt(totalIn.value);
+        update();
       });
-      card.appendChild(table);
-      if (r.total !== null) {
-        card.appendChild(el('div', '合計:' + yen(r.total) + (r.guessed ? '(推定)' : ''), 'info'));
+      const check = el('div');
+      card.appendChild(check);
+
+      // 直すたびに、合計の一致と要確認の残りを確かめ直す
+      function update() {
         const sum = r.items.reduce((s, it) => s + it.amount, 0);
-        if (r.items.length && sum === r.total) {
-          card.appendChild(el('div', '✅ 品目の合計と一致しています', 'ok'));
+        check.innerHTML = '';
+        if (!r.date) check.appendChild(el('div', '⚠️ 日付を入れてください', 'warn'));
+        if (r.total === null) {
+          check.appendChild(el('div', '⚠️ 合計を入れてください', 'warn'));
+        } else if (r.items.length && sum === r.total) {
+          check.appendChild(el('div', '✅ 品目の合計と一致しています', 'ok'));
         } else {
-          card.appendChild(el('div', '⚠️ 品目の合計(' + yen(sum) + ')と合いません。要確認', 'warn'));
+          check.appendChild(el('div', '⚠️ 品目の合計(' + yen(sum) + ')と合いません', 'warn'));
         }
-      } else {
-        card.appendChild(el('div', '⚠️ 合計が読み取れませんでした', 'warn'));
+        const n = r.items.filter(it => it.kind === '要確認').length;
+        if (n) check.appendChild(el('div', '⚠️ 要確認が ' + n + ' 件あります', 'warn'));
       }
+
+      // 品目1つ分の入力欄を作る
+      function addItemRow(it) {
+        const box = el('div', undefined, 'item');
+        const nameIn = el('input', undefined, 'name');
+        nameIn.type = 'text';
+        nameIn.value = it.name;
+        nameIn.placeholder = '品名';
+        const amtIn = el('input', undefined, 'amt');
+        amtIn.type = 'number';
+        amtIn.inputMode = 'numeric';
+        amtIn.value = it.amount;
+        const del = el('button', '削除', 'del');
+        const row2 = el('div', undefined, 'row2');
+        row2.appendChild(amtIn);
+        row2.appendChild(el('span', '円'));
+        row2.appendChild(del);
+
+        const catSel = el('select');
+        catSel.appendChild(new Option('区分を選ぶ', ''));
+        CATEGORIES.forEach(c => catSel.appendChild(new Option(c, c)));
+        catSel.value = it.category;
+        catSel.style.display = it.kind === '経費' ? '' : 'none';
+
+        const kinds = el('div', undefined, 'kinds');
+        KINDS.forEach(k => {
+          const b = el('button', k);
+          if (it.kind === k) b.classList.add('sel');
+          b.addEventListener('click', () => {
+            it.kind = k;
+            kinds.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b));
+            catSel.style.display = k === '経費' ? '' : 'none';
+            update();
+          });
+          kinds.appendChild(b);
+        });
+
+        nameIn.addEventListener('input', () => { it.name = nameIn.value; });
+        amtIn.addEventListener('input', () => { it.amount = toInt(amtIn.value); update(); });
+        catSel.addEventListener('change', () => { it.category = catSel.value; });
+        del.addEventListener('click', () => {
+          r.items.splice(r.items.indexOf(it), 1);
+          box.remove();
+          update();
+        });
+
+        box.appendChild(nameIn);
+        box.appendChild(row2);
+        box.appendChild(kinds);
+        box.appendChild(catSel);
+        list.appendChild(box);
+      }
+
+      r.items.forEach(addItemRow);
+      addBtn.addEventListener('click', () => {
+        const it = { name: '', amount: 0, kind: '要確認', category: '' };
+        r.items.push(it);
+        addItemRow(it);
+        update();
+      });
+      update();
+
       const details = el('details');
       details.appendChild(el('summary', '読み取った文字(全部)'));
       details.appendChild(el('pre', r.lines.join('\n')));
@@ -152,7 +264,7 @@
       }
       return worker;
     }
-    // 選ばれた写真を1枚ずつ表示して、文字を読み取って整理する
+    // 選ばれた写真を1枚ずつ表示して、文字を読み取って編集画面にする
     async function handlePhotos(files) {
       const results = document.getElementById('results');
       results.innerHTML = '';
@@ -168,7 +280,7 @@
         setStatus((i + 1) + ' / ' + files.length + ' 枚目を読み取り中…');
         const { data: { text } } = await w.recognize(files[i]);
         wait.remove();
-        showParsed(card, parseReceipt(text || ''));
+        renderEditor(card, parseReceipt(text || ''));
       }
       setStatus('完了しました(' + files.length + ' 枚)');
     }
