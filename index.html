@@ -4,6 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kシート</title>
+  <!-- PWA:アプリの名刺(マニフェスト)とアイコン・テーマ色 -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#2b6cb0">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
   <style>
     body { font-family: sans-serif; margin: 16px; background: #f5f5f5; }
     h1 { font-size: 1.6em; }
@@ -38,14 +43,16 @@
     .cardhead { display: flex; justify-content: space-between; align-items: center;
                 margin-bottom: 8px; color: #666; font-size: 0.85em; }
     #count { color: #444; }
+    #offline { color: #444; font-size: 0.9em; }
+    .ver { color: #888; font-size: 0.8em; text-align: center; margin-top: 24px; }
     .export { background: white; border-radius: 12px; padding: 12px; margin: 8px 0; }
     .export .row { display: flex; gap: 8px; align-items: center; }
     .export input[type=month] { flex: 1; }
     .export button { padding: 10px 14px; border: none; border-radius: 8px;
                      background: #2f855a; color: white; font-size: 1em; }
   </style>
-  <!-- ブラウザの中で文字を読む部品(Tesseract.js) -->
-  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <!-- ブラウザの中で文字を読む部品(Tesseract.js 5.1.1)。外の CDN ではなく自分のサイトから配る -->
+  <script src="vendor/tesseract/tesseract.min.js"></script>
 </head>
 <body>
   <h1>Kシート</h1>
@@ -61,6 +68,7 @@
   </div>
   <p id="status"></p>
   <p id="count"></p>
+  <p id="offline"></p>
   <div class="export">
     <div class="row">
       <input type="month" id="month">
@@ -69,6 +77,7 @@
     <div id="exportMsg"></div>
   </div>
   <div id="results"></div>
+  <p class="ver">Kシート v1.0(70点版)</p>
   <script>
     let worker = null;
     const DATE_RE = /(20\d{2})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})/;
@@ -409,7 +418,13 @@
     async function getWorker() {
       if (!worker) {
         setStatus('読み取りの準備中…(初回は辞書のダウンロードで少し時間がかかります)');
+        // 部品と辞書の場所を、自分のサイトの中に指定する(絶対 URL にしておく)
+        const base = new URL('vendor/', location.href).href;
         worker = await Tesseract.createWorker('jpn+eng', 1, {
+          workerPath: base + 'tesseract/worker.min.js',
+          corePath: base + 'tesseract-core/',
+          langPath: base + 'lang',
+          workerBlobURL: false,
           logger: m => {
             if (m.status === 'recognizing text') {
               setStatus('読み取り中… ' + Math.round(m.progress * 100) + '%');
@@ -449,6 +464,31 @@
     document.getElementById('gallery').addEventListener('change', e => handlePhotos(e.target.files));
     showSaved();
     initMonth();
+
+    // ===== PWA:留守番係(サービスワーカー)の登録と、圏外で使える準備の確認 =====
+    async function checkOffline() {
+      const line = document.getElementById('offline');
+      if (!('caches' in window)) return true;
+      const lang = await caches.match('vendor/lang/jpn.traineddata.gz') && await caches.match('vendor/lang/eng.traineddata.gz');
+      const core = await caches.match('vendor/tesseract-core/tesseract-core-simd-lstm.wasm.js') ||
+                   await caches.match('vendor/tesseract-core/tesseract-core-lstm.wasm.js');
+      const ok = !!(lang && core && await caches.match('index.html'));
+      line.textContent = ok ? '📴 圏外でも使えます' : '🌐 圏外で使う準備中…(ネットにつないだまま少し待ってください)';
+      return ok;
+    }
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js').then(() => {
+        let n = 0;
+        const timer = setInterval(async () => {
+          if (await checkOffline() || ++n > 24) clearInterval(timer);
+        }, 5000);
+        checkOffline();
+      }).catch(e => {
+        document.getElementById('offline').textContent = '⚠️ 圏外で使う準備ができませんでした:' + e.message;
+      });
+    }
+    // 空き容量が少なくなっても、このサイトのデータを消さないようにブラウザへお願いする
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   </script>
 </body>
 </html>
