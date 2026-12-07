@@ -38,6 +38,11 @@
     .cardhead { display: flex; justify-content: space-between; align-items: center;
                 margin-bottom: 8px; color: #666; font-size: 0.85em; }
     #count { color: #444; }
+    .export { background: white; border-radius: 12px; padding: 12px; margin: 8px 0; }
+    .export .row { display: flex; gap: 8px; align-items: center; }
+    .export input[type=month] { flex: 1; }
+    .export button { padding: 10px 14px; border: none; border-radius: 8px;
+                     background: #2f855a; color: white; font-size: 1em; }
   </style>
   <!-- ブラウザの中で文字を読む部品(Tesseract.js) -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
@@ -56,6 +61,13 @@
   </div>
   <p id="status"></p>
   <p id="count"></p>
+  <div class="export">
+    <div class="row">
+      <input type="month" id="month">
+      <button id="exportBtn">CSV を書き出す</button>
+    </div>
+    <div id="exportMsg"></div>
+  </div>
   <div id="results"></div>
   <script>
     let worker = null;
@@ -305,6 +317,94 @@
       });
       showCount();
     }
+    // ===== 月1回の CSV 書き出し =====
+    // 列:日付, 区分, 購入先, 内容, 金額(ヤフオク収支帳の経費明細に合わせる)
+    // 仕入れ=レシートごとに1行「仕入れ(まとめ)」、経費=品目ごとに1行、私用=書き出さない
+    function csvCell(v, isText) {
+      let s = String(v === null || v === undefined ? '' : v);
+      // 表計算ソフトで式として動かないように(CSV インジェクション対策)
+      // 先頭が = + - @ タブ 改行 のとき、または空白のあとに = + - @ が来るときは、頭に ' を付けて文字扱いにする
+      if (isText && /^(?:[\t\r\n]|[\s\uFEFF]*[=+\-@])/.test(s)) s = "'" + s;
+      if (/[",\r\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+      return s;
+    }
+    // 金額を数値として確かめる(数字でなければ 0 にして注意を出す)
+    function amountOf(it, warns, where) {
+      const n = Number(it.amount);
+      if (typeof it.amount === 'number' && Number.isFinite(n)) return Math.round(n);
+      if (Number.isFinite(n)) {
+        warns.push(where + ':「' + it.name + '」の金額が文字になっていたので数字に直しました');
+        return Math.round(n);
+      }
+      warns.push(where + ':「' + it.name + '」の金額が数字ではありません(0 円で計算)');
+      return 0;
+    }
+    function buildRows(month) {
+      const rows = [], warns = [];
+      const list = saved.filter(r => r.date && r.date.slice(0, 7) === month)
+                        .sort((a, b) => a.date.localeCompare(b.date));
+      const noDate = saved.filter(r => !r.date).length;
+      if (noDate) warns.push('日付のないレシートが ' + noDate + ' 枚あります(どの月にも入りません)');
+      list.forEach(r => {
+        const store = r.store || '';
+        const where = r.date + ' ' + store;
+        const items = Array.isArray(r.items) ? r.items : [];
+        items.forEach(it => { it.amount = amountOf(it, warns, where); });
+        const sum = items.reduce((s, it) => s + it.amount, 0);
+        if (r.total !== sum) warns.push(r.date + ' ' + store + ':品目の合計がレシートの合計と合いません');
+        const pending = items.filter(it => it.kind === '要確認').length;
+        if (pending) warns.push(r.date + ' ' + store + ':要確認が ' + pending + ' 件(書き出しません)');
+        const buys = items.filter(it => it.kind === '仕入れ');
+        if (buys.length) {
+          rows.push([r.date, '仕入れ(まとめ)', store,
+                     buys.map(it => it.name).join('・') + ' ' + buys.length + '点',
+                     buys.reduce((s, it) => s + it.amount, 0)]);
+        }
+        items.filter(it => it.kind === '経費').forEach(it => {
+          if (!it.category) warns.push(r.date + ' ' + store + ':「' + it.name + '」の区分が未選択');
+          rows.push([r.date, it.category || '未選択', store, it.name, it.amount]);
+        });
+      });
+      return { rows: rows, warns: warns, count: list.length };
+    }
+    function toCsv(rows) {
+      const head = ['日付', '区分', '購入先', '内容', '金額'];
+      const lines = [head.join(',')].concat(rows.map(r =>
+        [csvCell(r[0]), csvCell(r[1], true), csvCell(r[2], true), csvCell(r[3], true), csvCell(r[4])].join(',')));
+      return '\uFEFF' + lines.join('\r\n') + '\r\n';  // 先頭に BOM、改行は CRLF
+    }
+    function exportCsv() {
+      const msg = document.getElementById('exportMsg');
+      msg.innerHTML = '';
+      const month = document.getElementById('month').value;
+      if (!month) { msg.appendChild(el('div', '⚠️ 月を選んでください', 'warn')); return; }
+      const b = buildRows(month);
+      if (!b.count) { msg.appendChild(el('div', '⚠️ ' + month + ' のレシートはありません', 'warn')); return; }
+      b.warns.forEach(w => msg.appendChild(el('div', '⚠️ ' + w, 'warn')));
+      if (!b.rows.length) {
+        msg.appendChild(el('div', '⚠️ 書き出す明細がありません(仕入れ・経費の品目がありません)', 'warn'));
+        return;
+      }
+      if (b.warns.length && !confirm('注意が ' + b.warns.length + ' 件あります。このまま書き出しますか?')) return;
+      const blob = new Blob([toCsv(b.rows)], { type: 'text/csv;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'Kシート_' + month + '_経費明細.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      msg.appendChild(el('div', '✅ ' + b.count + ' 枚・' + b.rows.length + ' 行を書き出しました', 'ok'));
+    }
+    // 月の初期値:いちばん新しいレシートの月(なければ今月)
+    function initMonth() {
+      const dates = saved.map(r => r.date).filter(d => d).sort();
+      const now = new Date();
+      document.getElementById('month').value = dates.length ? dates[dates.length - 1].slice(0, 7)
+        : now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
+    }
+    document.getElementById('exportBtn').addEventListener('click', exportCsv);
+
     // 文字を読む係(ワーカー)を1回だけ準備する
     async function getWorker() {
       if (!worker) {
@@ -348,6 +448,7 @@
     document.getElementById('camera').addEventListener('change', e => handlePhotos(e.target.files));
     document.getElementById('gallery').addEventListener('change', e => handlePhotos(e.target.files));
     showSaved();
+    initMonth();
   </script>
 </body>
 </html>
