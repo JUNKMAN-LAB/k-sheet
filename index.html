@@ -77,12 +77,14 @@
     <div id="exportMsg"></div>
   </div>
   <div id="results"></div>
-  <p class="ver">Kシート v1.0(70点版)</p>
+  <p class="ver">Kシート v1.1(¥ のない金額にも対応)</p>
   <script>
     let worker = null;
     const DATE_RE = /(20\d{2})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})/;
     // 品目ではない金額の行(お預り・お釣り・税など)
     const SKIP_RE = /預|釣|税|対象|小計|残高|ポイント|エコポ|決済/;
+    // ¥ のない行で、行末の数字を金額とみなさない行(店名・電話・番号・日時など)
+    const NOT_AMOUNT_RE = /店|TEL|電話|番号|登録|No\.|NO\.|#|:|：|ID/;
     const KINDS = ['仕入れ', '経費', '私用', '要確認'];
     const CATEGORIES = ['部品・材料', '梱包資材', '送料(商品以外)', '工具・備品',
                         '交通費', '通信費', '手数料(その他)', 'その他'];
@@ -119,12 +121,25 @@
                    .trim())
         .filter(l => l);
     }
-    // 行から金額を取り出す(なければ null)
-    function parseAmount(line) {
-      const m = line.match(/¥\s*(\d[\d,.\s]*)/);
-      if (!m) return null;
-      const n = parseInt(m[1].replace(/[^\d]/g, ''), 10);
+    function digits(s) {
+      const n = parseInt(s.replace(/[^\d]/g, ''), 10);
       return isNaN(n) ? null : n;
+    }
+    // 行から金額を取り出す(なければ null)。a=金額、at=金額が始まる位置、yen=¥が付いていたか
+    function parseAmount(line) {
+      // ① ¥ の付いた金額
+      let m = line.match(/¥\s*(\d[\d,.\s]*)/);
+      if (m) {
+        const n = digits(m[1]);
+        if (n !== null) return { a: n, at: m.index, yen: true };
+      }
+      // ② ¥ がなくても、行末の数字(100円ショップのレシートなど)。店名・電話・日付の行は除く
+      if (NOT_AMOUNT_RE.test(line) || DATE_RE.test(line)) return null;
+      m = line.match(/\s(\d{1,3}(?:[,.]\d{3})+|\d{1,6})\s*円?[\s*_~\-—|.]*$/);
+      if (!m || /^0\d/.test(m[1])) return null;
+      // 数字の前に名前らしい文字がない行(数字だけの行)は金額にしない
+      if (!/[^\d\s]/.test(line.slice(0, m.index))) return null;
+      return { a: digits(m[1]), at: m.index, yen: false };
     }
     // レシート1枚分の文字から、日付・店名・品目・合計を拾い出す
     function parseReceipt(raw) {
@@ -137,16 +152,20 @@
           if (d) date = d[1] + '-' + d[2].padStart(2, '0') + '-' + d[3].padStart(2, '0');
         }
         if (!store && l.includes('店')) store = l.replace(/[|｜]/g, '').trim();
-        const a = parseAmount(l);
-        if (a !== null) amountLines.push({ i: i, l: l, a: a });
+        const p = parseAmount(l);
+        if (p) amountLines.push({ i: i, l: l, a: p.a, at: p.at, yen: p.yen });
       });
       // 合計を探す。見つからなければ、お預り・お釣り以外でいちばん大きい金額を推定値にする
       let total = null, totalIdx = -1, guessed = false;
-      const t = amountLines.find(x => /合計/.test(x.l) && !/税|対象/.test(x.l));
+      // 「合計」の行(税・対象・小計の行と、0円の行は除く)。¥ の付いた行を優先
+      const isTotal = x => /合計/.test(x.l) && !/税|対象|小計/.test(x.l) && x.a > 0;
+      const t = amountLines.find(x => isTotal(x) && x.yen) || amountLines.find(isTotal);
       if (t) {
         total = t.a; totalIdx = t.i;
       } else {
-        const c = amountLines.filter(x => !/預|釣/.test(x.l));
+        // 推定:¥ の付いた行があればその中から、なければ全部から(お預り・お釣り・小計は除く)
+        const yenLines = amountLines.filter(x => x.yen && !/預|釣/.test(x.l));
+        const c = yenLines.length ? yenLines : amountLines.filter(x => !/預|釣|小計/.test(x.l));
         if (c.length) {
           total = Math.max(...c.map(x => x.a));
           totalIdx = c.find(x => x.a === total).i;
@@ -157,11 +176,14 @@
       const items = amountLines
         .filter(x => x.i < totalIdx && !SKIP_RE.test(x.l))
         .map(x => {
-          let name = x.l.split('¥')[0].replace(/[|｜=]/g, '').trim();
+          let name = x.l.slice(0, x.at).replace(/[¥|｜=]/g, '').replace(/[\s\-—_*~.]+$/, '').trim();
           if (name.length < 2 && x.i > 0) name = lines[x.i - 1];
           return { name: name, amount: x.a, kind: '要確認', category: '' };
         });
-      return { date: date, store: store, items: items, total: total, guessed: guessed, lines: lines };
+      // 税抜の小計らしい行(×1.1 か ×1.08 で合計になる金額)は品目から外す。品目が2つ以上あるときだけ
+      const withTax = a => [1.1, 1.08].some(r => [Math.floor, Math.round].some(f => f(a * r) === total));
+      const items2 = (total && items.length > 1) ? items.filter(it => !withTax(it.amount)) : items;
+      return { date: date, store: store, items: items2, total: total, guessed: guessed, lines: lines };
     }
     // 読み取り結果を、手で直せる編集画面として並べる
     function renderEditor(card, r) {
