@@ -77,7 +77,7 @@
     <div id="exportMsg"></div>
   </div>
   <div id="results"></div>
-  <p class="ver">Kシート v1.1(¥ のない金額にも対応)</p>
+  <p class="ver">Kシート v1.2(税抜表示・点数チェックに対応)</p>
   <script>
     let worker = null;
     const DATE_RE = /(20\d{2})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})/;
@@ -183,7 +183,45 @@
       // 税抜の小計らしい行(×1.1 か ×1.08 で合計になる金額)は品目から外す。品目が2つ以上あるときだけ
       const withTax = a => [1.1, 1.08].some(r => [Math.floor, Math.round].some(f => f(a * r) === total));
       const items2 = (total && items.length > 1) ? items.filter(it => !withTax(it.amount)) : items;
-      return { date: date, store: store, items: items2, total: total, guessed: guessed, lines: lines };
+      // 税抜か税込かの手がかり:小計(または小計らしい行)と合計の関係
+      //   小計 = 合計 → 税込表示 / 小計 ×1.1 = 合計 → 税抜表示 / 分からなければ null
+      let taxBasis = null, subtotal = null;
+      if (total) {
+        const near = (a, b) => Math.abs(a - b) <= 1;
+        const sub = amountLines.find(x => /小計/.test(x.l) && (near(x.a, total) || near(x.a * TAX, total)));
+        if (sub) {
+          subtotal = sub.a;
+          taxBasis = near(sub.a, total) ? 'incl' : 'excl';
+        } else if (items2.length < items.length) {
+          subtotal = items.find(it => !items2.includes(it)).amount;  // 小計の文字が読めなかった小計らしい行
+          taxBasis = 'excl';
+        }
+      }
+      // レシートに印字された点数(「12点」など)。読み落としの確認に使う
+      let points = null;
+      lines.forEach(l => {
+        const m = l.match(/(\d{1,3})\s*点/);
+        if (m && points === null) points = parseInt(m[1], 10);
+      });
+      return { date: date, store: store, items: items2, total: total, guessed: guessed, lines: lines,
+               subtotal: subtotal, taxBasis: taxBasis, points: points };
+    }
+    // ===== 税抜表示のレシート(品目は税抜、合計は税込)=====
+    // 経費で食料品(軽減税率)は扱わないので、税率は 10% だけ。r.taxExcl=true のとき品目を税込に直す
+    const TAX = 1.1;
+    // 品目ごとの税込金額を返す。端数は、合計がレシートとぴったり合うように一番大きい品目で調整する
+    function inclAmounts(r) {
+      const raw = r.items.map(it => it.amount);
+      if (!r.taxExcl) return raw;
+      const incl = raw.map(a => Math.round(a * TAX));
+      const diff = r.total === null ? 0 : r.total - incl.reduce((s, a) => s + a, 0);
+      // 端数の範囲(品目の数まで)だけ調整する。それより大きくずれるときは調整しない(合わない注意が出る)
+      if (diff !== 0 && Math.abs(diff) <= incl.length) {
+        let big = 0;
+        incl.forEach((a, i) => { if (a > incl[big]) big = i; });
+        incl[big] += diff;
+      }
+      return incl;
     }
     // 読み取り結果を、手で直せる編集画面として並べる
     function renderEditor(card, r) {
@@ -213,20 +251,54 @@
         r.total = totalIn.value === '' ? null : toInt(totalIn.value);
         update();
       });
+      // 合わないときだけ出す切り替え:品目は税抜
+      const taxRow = el('label', undefined, 'field');
+      const taxIn = el('input');
+      taxIn.type = 'checkbox';
+      taxIn.checked = !!r.taxExcl;
+      taxRow.appendChild(taxIn);
+      taxRow.appendChild(el('span', '品目は税抜(10% を足して税込に直す)'));
+      card.appendChild(taxRow);
+      taxIn.addEventListener('change', () => { r.taxExcl = taxIn.checked; update(); });
       const check = el('div');
       card.appendChild(check);
 
       // 直すたびに、合計の一致と要確認の残りを確かめ直す
       function update() {
         const sum = r.items.reduce((s, it) => s + it.amount, 0);
+        const sumIncl = inclAmounts(r).reduce((s, a) => s + a, 0);
+        const match = r.total !== null && r.items.length > 0 && sumIncl === r.total;
+        // 税込で合っているときは切り替えを隠す(税抜にしているときは、戻せるように出しておく)
+        taxRow.style.display = (match && !r.taxExcl) ? 'none' : '';
         check.innerHTML = '';
         if (!r.date) check.appendChild(el('div', '⚠️ 日付を入れてください', 'warn'));
         if (r.total === null) {
           check.appendChild(el('div', '⚠️ 合計を入れてください', 'warn'));
-        } else if (r.items.length && sum === r.total) {
+        } else if (match && r.taxExcl) {
+          check.appendChild(el('div', '✅ 税込に直すと合計と一致(税抜 ' + yen(sum) + ' → 税込 ' + yen(sumIncl) +
+                                      ')。CSV は税込で書き出します', 'ok'));
+        } else if (match) {
           check.appendChild(el('div', '✅ 品目の合計と一致しています', 'ok'));
         } else {
-          check.appendChild(el('div', '⚠️ 品目の合計(' + yen(sum) + ')と合いません', 'warn'));
+          check.appendChild(el('div', '⚠️ 品目の合計(' + yen(sumIncl) + ')と合いません', 'warn'));
+          const t = sum * TAX;
+          if (!r.taxExcl && r.items.length && Math.abs(t - r.total) <= r.items.length) {
+            if (r.taxBasis === 'excl') {
+              check.appendChild(el('div', '💡 小計(' + yen(r.subtotal) + ')から見て税抜表示のレシートです。' +
+                                          '「品目は税抜」にチェックすると一致します', 'ok'));
+            } else if (r.taxBasis === 'incl') {
+              // 小計=合計なのに ×1.1 で合うのは、読み落とし(品目がちょうど1割ぶん足りない)の可能性が高い
+              check.appendChild(el('div', '⚠️ 小計(' + yen(r.subtotal) + ')から見て税込表示のレシートです。' +
+                                          '品目の読み落としがないか確認してください', 'warn'));
+            } else {
+              check.appendChild(el('div', '💡 ×1.1 で合計と一致します。品目が税抜かどうかレシートで確かめてから' +
+                                          'チェックしてください(読み落としでも同じことが起きます)', 'ok'));
+            }
+          }
+        }
+        if (r.points && r.points !== r.items.length) {
+          check.appendChild(el('div', '⚠️ レシートは ' + r.points + ' 点、品目は ' + r.items.length +
+                                      ' 件です(数量が2以上の品目がなければ、読み落としか重複です)', 'warn'));
         }
         const n = r.items.filter(it => it.kind === '要確認').length;
         if (n) check.appendChild(el('div', '⚠️ 要確認が ' + n + ' 件あります', 'warn'));
@@ -381,7 +453,10 @@
         const where = r.date + ' ' + store;
         const items = Array.isArray(r.items) ? r.items : [];
         items.forEach(it => { it.amount = amountOf(it, warns, where); });
-        const sum = items.reduce((s, it) => s + it.amount, 0);
+        // 税抜表示のレシートは、品目ごとに税込へ直した金額で書き出す
+        const incl = inclAmounts({ items: items, total: r.total, taxExcl: r.taxExcl });
+        const out = new Map(items.map((it, k) => [it, incl[k]]));  // 保存データには書き込まない
+        const sum = incl.reduce((s, a) => s + a, 0);
         if (r.total !== sum) warns.push(r.date + ' ' + store + ':品目の合計がレシートの合計と合いません');
         const pending = items.filter(it => it.kind === '要確認').length;
         if (pending) warns.push(r.date + ' ' + store + ':要確認が ' + pending + ' 件(書き出しません)');
@@ -389,11 +464,11 @@
         if (buys.length) {
           rows.push([r.date, '仕入れ(まとめ)', store,
                      buys.map(it => it.name).join('・') + ' ' + buys.length + '点',
-                     buys.reduce((s, it) => s + it.amount, 0)]);
+                     buys.reduce((s, it) => s + out.get(it), 0)]);
         }
         items.filter(it => it.kind === '経費').forEach(it => {
           if (!it.category) warns.push(r.date + ' ' + store + ':「' + it.name + '」の区分が未選択');
-          rows.push([r.date, it.category || '未選択', store, it.name, it.amount]);
+          rows.push([r.date, it.category || '未選択', store, it.name, out.get(it)]);
         });
       });
       return { rows: rows, warns: warns, count: list.length };
